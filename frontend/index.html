@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Exam Generator</title>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            max-width: 800px;
+            margin: 40px auto;
+            padding: 20px;
+            background-color: #f5f7fa;
+            color: #333;
+        }
+        .container {
+            background: white;
+            padding: 30px;
+            border-radius: 10px;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.1);
+        }
+        h1 {
+            text-align: center;
+            color: #2c3e50;
+        }
+        .upload-section {
+            display: flex;
+            flex-direction: column;
+            gap: 15px;
+            margin-bottom: 20px;
+        }
+        input[type="file"] {
+            padding: 10px;
+            border: 2px dashed #bdc3c7;
+            border-radius: 5px;
+            text-align: center;
+        }
+        button {
+            background-color: #3498db;
+            color: white;
+            border: none;
+            padding: 12px 20px;
+            font-size: 16px;
+            border-radius: 5px;
+            cursor: pointer;
+            transition: background 0.3s;
+        }
+        button:hover {
+            background-color: #2980b9;
+        }
+        button:disabled {
+            background-color: #95a5a6;
+            cursor: not-allowed;
+        }
+        #result-container {
+            margin-top: 30px;
+            display: none;
+        }
+        .exam-content {
+            background-color: #ffffff;
+            padding: 30px;
+            border: 1px solid #e9ecef;
+            border-radius: 5px;
+            line-height: 1.6;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.05);
+        }
+        .exam-content h1, .exam-content h2, .exam-content h3 {
+            color: #2c3e50;
+            border-bottom: 1px solid #eee;
+            padding-bottom: 8px;
+            margin-top: 25px;
+        }
+        .exam-content p, .exam-content li {
+            font-size: 15px;
+        }
+        .loader {
+            display: none;
+            text-align: center;
+            margin: 20px 0;
+            font-weight: bold;
+            color: #e67e22;
+        }
+        
+        /* 🖨️ Print CSS: Hides buttons and backgrounds when saving to PDF */
+        @media print {
+            .upload-section, h1, #printBtn, .back-btn {
+                display: none !important;
+            }
+            body, .container, .exam-content {
+                background: white;
+                box-shadow: none;
+                border: none;
+                margin: 0;
+                padding: 0;
+            }
+        }
+    </style>
+</head>
+<body>
+
+    <div class="container">
+        <h1>📚 AI Exam Generator</h1>
+        
+        <div class="upload-section">
+            <label for="pdfUpload">Upload your syllabus PDF:</label>
+            <input type="file" id="pdfUpload" accept="application/pdf">
+            <button id="generateBtn" onclick="uploadPDF()">Generate Exam</button>
+            <button id="historyBtn" onclick="fetchHistory()" style="background-color: #9b59b6; margin-top: 10px;">
+                📂 View Past Exams
+            </button>
+        </div>
+
+        <div id="loader" class="loader">
+            ⏳ Analyzing syllabus, generating questions, and saving to database...
+        </div>
+
+        <div id="result-container">
+            <h2>Generated Exam Paper:</h2>
+            
+            <button id="printBtn" onclick="window.print()" style="margin-bottom: 20px; background-color: #27ae60;">
+                🖨️ Download / Print Exam
+            </button>
+            
+            <div id="examOutput" class="exam-content"></div>
+        </div>
+    </div>
+
+    <!-- Marked.js library for Markdown parsing -->
+    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    
+    <script>
+        // 1. Upload and Generate Exam Function
+        async function uploadPDF() {
+            const fileInput = document.getElementById('pdfUpload');
+            const generateBtn = document.getElementById('generateBtn');
+            const loader = document.getElementById('loader');
+            const resultContainer = document.getElementById('result-container');
+            const examOutput = document.getElementById('examOutput');
+
+            if (fileInput.files.length === 0) {
+                alert('Please select a PDF file first!');
+                return;
+            }
+
+            const file = fileInput.files[0];
+            const formData = new FormData();
+            formData.append('file', file);
+
+            // Update UI for loading state
+            generateBtn.disabled = true;
+            loader.style.display = 'block';
+            loader.textContent = '⏳ Analyzing syllabus, generating questions, and saving to database...';
+            resultContainer.style.display = 'none';
+            examOutput.innerHTML = ''; 
+
+            try {
+                const response = await fetch('http://localhost:5000/api/upload/syllabus', {
+                    method: 'POST',
+                    body: formData
+                });
+
+                const data = await response.json();
+
+                if (!response.ok) {
+                    throw new Error(data.error || 'Failed to generate exam');
+                }
+
+                // Parse the Markdown into standard HTML
+                examOutput.innerHTML = marked.parse(data.examPaper);
+                resultContainer.style.display = 'block';
+
+            } catch (error) {
+                console.error('Error:', error);
+                alert('Error: ' + error.message);
+            } finally {
+                // Reset UI
+                generateBtn.disabled = false;
+                loader.style.display = 'none';
+            }
+        }
+
+        // 2. Fetch and Display History Function
+        async function fetchHistory() {
+            const resultContainer = document.getElementById('result-container');
+            const examOutput = document.getElementById('examOutput');
+            const loader = document.getElementById('loader');
+
+            loader.style.display = 'block';
+            loader.textContent = '📂 Fetching exam history...';
+            resultContainer.style.display = 'none';
+
+            try {
+                // Call the new backend route
+                const response = await fetch('http://localhost:5000/api/upload/history');
+                const exams = await response.json();
+
+                if (!response.ok) throw new Error('Failed to fetch history');
+
+                if (exams.length === 0) {
+                    examOutput.innerHTML = '<p>No saved exams found.</p>';
+                } else {
+                    // Build a list of past exams
+                    let historyHTML = '<h3>Your Saved Exams</h3><ul style="padding-left: 0;">';
+                    
+                    exams.forEach(exam => {
+                        // Format the date
+                        const date = new Date(exam.createdAt).toLocaleString();
+                        
+                        // We store the raw exam text in a data attribute so we can display it when clicked
+                        historyHTML += `
+                            <li style="margin-bottom: 15px; padding: 15px; border: 1px solid #ddd; border-radius: 5px; list-style-type: none; background: #fafafa;">
+                                <strong style="font-size: 16px; color: #2c3e50;">Syllabus:</strong> ${exam.filename} <br>
+                                <small style="color: #7f8c8d;">Generated on: ${date}</small><br>
+                                <button onclick="displaySavedExam(\`${encodeURIComponent(exam.generatedExam)}\`)" 
+                                        style="margin-top: 10px; padding: 8px 15px; font-size: 14px; background-color: #34495e;">
+                                    👀 View Exam
+                                </button>
+                            </li>
+                        `;
+                    });
+                    
+                    historyHTML += '</ul>';
+                    examOutput.innerHTML = historyHTML;
+                }
+
+                resultContainer.style.display = 'block';
+
+            } catch (error) {
+                console.error('Error:', error);
+                alert('Error fetching history: ' + error.message);
+            } finally {
+                loader.style.display = 'none';
+            }
+        }
+
+        // 3. Helper function to show a specific exam when clicked
+        function displaySavedExam(encodedExamText) {
+            const examOutput = document.getElementById('examOutput');
+            
+            // Decode the text and parse it with Marked.js
+            const decodedText = decodeURIComponent(encodedExamText);
+            examOutput.innerHTML = marked.parse(decodedText);
+            
+            // Add a "Back to History" button at the top
+            const backBtn = document.createElement('button');
+            backBtn.className = 'back-btn'; // Added class so print CSS hides it
+            backBtn.textContent = '⬅️ Back to History';
+            backBtn.style.marginBottom = '20px';
+            backBtn.style.backgroundColor = '#7f8c8d';
+            backBtn.onclick = fetchHistory;
+            
+            examOutput.prepend(backBtn);
+        }
+    </script>
+</body>
+</html>
