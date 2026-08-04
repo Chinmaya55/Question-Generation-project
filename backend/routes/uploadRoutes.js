@@ -1,10 +1,16 @@
 const express = require('express');
 const multer = require('multer');
-const pdfParse = require('pdf-extraction');
-const { GoogleGenAI } = require('@google/genai'); 
+const pdfExtraction = require('pdf-extraction');
+const { PDFParse: pdfParseFallback } = require('pdf-parse');
+const { GoogleGenAI } = require('@google/genai');
 const Exam = require('../models/Exam');
 
 const router = express.Router();
+
+if (process.env.DISABLE_TLS_CERT_VERIFICATION === 'true') {
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+    console.warn('⚠️ TLS certificate verification is disabled. Use only in development.');
+}
 
 // Initialize the AI client using your .env key
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
@@ -14,6 +20,48 @@ const upload = multer({
     storage: storage,
     limits: { fileSize: 10 * 1024 * 1024 } 
 });
+
+const validatePdfBuffer = async (buffer) => {
+    let pdfData;
+    try {
+        pdfData = await pdfExtraction(buffer);
+    } catch (pdfError) {
+        console.warn('pdf-extraction failed during validation, falling back to pdf-parse:', pdfError.message);
+        pdfData = await pdfParseFallback(buffer);
+    }
+
+    if (!pdfData || !pdfData.text || !pdfData.text.trim()) {
+        throw new Error('Could not extract readable text from PDF. Please upload a different PDF.');
+    }
+
+    const text = pdfData.text.replace(/\n\s*\n/g, '\n').trim();
+    if (text.length < 100) {
+        throw new Error('PDF contains too little readable text. Please upload a more complete syllabus.');
+    }
+
+    const pages = pdfData.numpages ?? pdfData.info?.NPages ?? null;
+    if (pages !== null && pages < 1) {
+        throw new Error('PDF contains no readable pages.');
+    }
+
+    return { text, pages };
+};
+
+const aiGenerateWithRetry = async (prompt, attempt = 0) => {
+    try {
+        const aiResponse = await ai.models.generateContent({
+            model: 'gemini-3.6-flash',
+            contents: prompt,
+        });
+        return aiResponse.text;
+    } catch (error) {
+        if (attempt < 2) {
+            console.warn(`Retrying AI generation, attempt ${attempt + 2}...`, error.message);
+            return aiGenerateWithRetry(prompt, attempt + 1);
+        }
+        throw error;
+    }
+};
 
 // ==========================================
 // 1. POST ROUTE: UPLOAD SYLLABUS & GENERATE EXAM
@@ -27,18 +75,30 @@ router.post('/syllabus', upload.single('file'), async (req, res) => {
             return res.status(400).json({ error: 'Invalid file format. Please upload a PDF.' });
         }
 
-        // 1. Extract and clean the text
-        const pdfData = await pdfParse(req.file.buffer);
-        let extractedText = pdfData.text.replace(/\n\s*\n/g, '\n').trim();
-
-        if (!extractedText) {
-            return res.status(400).json({ error: 'Could not extract text.' });
-        }
+        // 1. Extract and clean the text using validation logic
+        const { text: extractedText } = await validatePdfBuffer(req.file.buffer);
 
         // 👇 THIS IS THE NEW OPTIMIZED PROMPT 👇
         // 2. Craft the Prompt for the AI 
+        const subject = req.body.subject || 'General';
+        const teacherName = req.body.teacherName || 'Course Instructor';
+        const template = req.body.template || 'Standard';
+        const format = req.body.format || 'Standard Exam';
+        const tags = typeof req.body.tags === 'string'
+            ? req.body.tags.split(',').map((tag) => tag.trim()).filter(Boolean)
+            : Array.isArray(req.body.tags)
+                ? req.body.tags.map((tag) => tag.trim()).filter(Boolean)
+                : [];
+
         const prompt = `
 You are a distinguished Senior Professor and Chief Examiner in the Department of Computer Science and Engineering. Your objective is to synthesize the provided academic material into a rigorous, university-level examination paper that evaluates deep theoretical understanding and advanced applied system design.
+
+EXAM CONTEXT:
+- Subject: ${subject}
+- Instructor: ${teacherName}
+- Template: ${template}
+- Tags: ${tags.length ? tags.join(', ') : 'None'}
+- Output format: ${format}
 
 CRITICAL CONSTRAINTS & GENERATION RULES:
 
@@ -72,18 +132,21 @@ ${extractedText}
         // 👆 END OF NEW PROMPT 👆
 
         // 3. Call the Gemini API
-        const aiResponse = await ai.models.generateContent({
-            model: 'gemini-3.6-flash',
-            contents: prompt
-        });
-
-        const examText = aiResponse.text;
+        const examText = await aiGenerateWithRetry(prompt);
 
         // 4. Save the document to MongoDB
         const newExam = new Exam({
             filename: req.file.originalname,
+            subject,
+            teacherName,
+            template,
+            format,
+            tags,
             rawSyllabusText: extractedText,
-            generatedExam: examText
+            generatedExam: examText,
+            finalExam: examText,
+            ownerId: req.body.userId || 'anonymous',
+            ownerEmail: req.body.userEmail || '',
         });
         
         await newExam.save(); 
@@ -92,7 +155,13 @@ ${extractedText}
         // 5. Send the response back to the frontend
         res.status(200).json({
             message: "✅ Syllabus parsed, exam generated, and saved to database successfully",
-            examPaper: examText
+            examPaper: examText,
+            examId: newExam._id,
+            subject,
+            teacherName,
+            template,
+            format,
+            tags,
         });
 
     } catch (error) {
@@ -102,21 +171,120 @@ ${extractedText}
 });
 
 // ==========================================
-// 2. GET ROUTE: FETCH EXAM HISTORY
+// 2. POST ROUTE: VALIDATE PDF UPLOAD
+// ==========================================
+router.post('/validate', upload.single('file'), async (req, res) => {
+    try {
+        if (!req.file) {
+            return res.status(400).json({ error: 'No file uploaded.' });
+        }
+        if (req.file.mimetype !== 'application/pdf') {
+            return res.status(400).json({ error: 'Invalid file format. Please upload a PDF.' });
+        }
+
+        const validated = await validatePdfBuffer(req.file.buffer);
+        res.status(200).json({ message: 'PDF is readable.', pages: validated.pages });
+    } catch (error) {
+        console.error('❌ PDF validation failed:', error.message);
+        res.status(400).json({ error: error.message });
+    }
+});
+
+// ==========================================
+// 3. GET ROUTE: FETCH EXAM HISTORY
 // ==========================================
 router.get('/history', async (req, res) => {
     try {
         console.log("📂 Fetching exam history from database...");
+        const ownerId = req.query.userId;
+        if (!ownerId) {
+            return res.status(400).json({ error: 'Missing user ID for history request.' });
+        }
         
-        // Find all exams and sort them by the newest date first (-1)
-        const exams = await Exam.find().sort({ createdAt: -1 });
+        const exams = await Exam.find({ ownerId }).sort({ createdAt: -1 });
         
-        // Send the array of saved exams back to the frontend
         res.status(200).json(exams);
         
     } catch (error) {
         console.error("❌ Error fetching history:", error);
         res.status(500).json({ error: 'Failed to fetch exam history' });
+    }
+});
+
+// ==========================================
+// 3. GET ROUTE: FETCH ANALYTICS
+// ==========================================
+router.get('/analytics', async (req, res) => {
+    try {
+        const ownerId = req.query.userId;
+        if (!ownerId) {
+            return res.status(400).json({ error: 'Missing user ID for analytics request.' });
+        }
+        const totalExams = await Exam.countDocuments({ ownerId });
+        const templateStats = await Exam.aggregate([
+            { $match: { ownerId } },
+            { $group: { _id: '$template', count: { $sum: 1 } } },
+            { $sort: { count: -1 } },
+            { $limit: 1 }
+        ]);
+        const tagStats = await Exam.aggregate([
+            { $match: { ownerId } },
+            { $unwind: '$tags' },
+            { $group: { _id: '$tags', count: { $sum: 1 } } },
+            { $sort: { count: -1 } },
+            { $limit: 1 }
+        ]);
+
+        res.status(200).json({
+            totalExams,
+            topTemplate: templateStats[0]?._id || 'Standard',
+            topTag: tagStats[0]?._id || 'None'
+        });
+    } catch (error) {
+        console.error('❌ Error fetching analytics:', error);
+        res.status(500).json({ error: 'Failed to fetch analytics' });
+    }
+});
+
+// ==========================================
+// 4. PUT ROUTE: UPDATE A SAVED EXAM
+// ==========================================
+router.put('/exam/:id', async (req, res) => {
+    try {
+        const { examText, subject, teacherName, template, tags, format, userId } = req.body;
+        const exam = await Exam.findById(req.params.id);
+
+        if (!exam) {
+            return res.status(404).json({ error: 'Exam not found' });
+        }
+
+        if (userId && exam.ownerId !== userId) {
+            return res.status(403).json({ error: 'You are not allowed to update this exam.' });
+        }
+
+        if (examText) {
+            exam.generatedExam = examText;
+            exam.finalExam = examText;
+        }
+        if (subject) exam.subject = subject;
+        if (teacherName) exam.teacherName = teacherName;
+        if (template) exam.template = template;
+        if (format) exam.format = format;
+        if (typeof tags !== 'undefined') {
+            exam.tags = Array.isArray(tags)
+                ? tags.map((tag) => tag.trim()).filter(Boolean)
+                : typeof tags === 'string'
+                    ? tags.split(',').map((tag) => tag.trim()).filter(Boolean)
+                    : exam.tags;
+        }
+
+        exam.updatedAt = Date.now();
+        await exam.save();
+
+        res.status(200).json({ message: 'Exam updated successfully', exam });
+    } catch (error) {
+        console.error('❌ Error updating exam:', error);
+        res.status(500).json({ error: 'Failed to update exam' });
     }
 });
 
